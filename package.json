@@ -1,0 +1,30 @@
+{
+  "name": "escuta-ai",
+  "version": "0.1.0",
+  "description": "Transcrição contínua do microfone e do áudio do computador com respostas por IA.",
+  "main": "src/main.js",
+  "author": "Escuta AI",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/renderer.js",
+    "dist:win": "electron-builder --win nsis",
+    "dist:linux": "electron-builder --linux AppImage deb",
+    "dist": "electron-builder --win nsis --linux AppImage deb"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.escutaai.desktop",
+    "productName": "Escuta AI",
+    "asar": true,
+    "files": ["src/**/*", "package.json", "README.md"],
+    "directories": { "output": "release" },
+    "win": { "target": "nsis" },
+    "linux": { "target": ["AppImage", "deb"], "category": "Utility" },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true }
+  }
+}
