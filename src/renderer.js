@@ -1,6 +1,56 @@
-const state = { active: false, mode: 'all', pipelines: [], streams: [], audioContext: null, animation: null, visualizerBars: [], audioBarData: new Uint8Array(64), lastAudioFrame: 0, history: [], selectedHistory: new Set(), settings: null, busy: false, answerQueue: [], answering: false, currentSttRequest: null, currentAnswerRequest: null };
+const state = { active: false, mode: 'all', pipelines: [], streams: [], audioContext: null, animation: null, visualizerBars: [], audioBarData: new Uint8Array(64), lastAudioFrame: 0, captureStartedAt: 0, timer: null, history: [], selectedHistory: new Set(), settings: null, busy: false, answerQueue: [], answering: false, currentSttRequest: null, currentAnswerRequest: null, streamingText: '', answerTarget: 'auto' };
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
+
+marked.use({ gfm: true, breaks: true });
+
+function markdownHtml(text) {
+  const source = String(text || '').replace(/^\uFEFF/, '');
+  return DOMPurify.sanitize(marked.parse(source), {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['style', 'iframe', 'object', 'embed'],
+    FORBID_ATTR: ['style', 'onerror', 'onclick']
+  });
+}
+
+function enhanceRichContent(root) {
+  root.querySelectorAll('pre code').forEach(code => {
+    if (!code.dataset.highlighted) hljs.highlightElement(code);
+    const pre = code.parentElement;
+    if (!pre.querySelector('.copy-code')) {
+      const button = document.createElement('button');
+      button.className = 'copy-code';
+      button.type = 'button';
+      button.textContent = 'Copiar';
+      button.addEventListener('click', async event => {
+        event.stopPropagation();
+        await navigator.clipboard.writeText(code.textContent);
+        button.textContent = 'Copiado';
+        setTimeout(() => { button.textContent = 'Copiar'; }, 1400);
+      });
+      pre.appendChild(button);
+    }
+  });
+  root.querySelectorAll('a').forEach(link => { link.target = '_blank'; link.rel = 'noreferrer noopener'; });
+  renderMathInElement(root, {
+    delimiters: [
+      { left: '$$', right: '$$', display: true },
+      { left: '\\[', right: '\\]', display: true },
+      { left: '\\(', right: '\\)', display: false },
+      { left: '$', right: '$', display: false }
+    ],
+    throwOnError: false,
+    ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
+  });
+}
+
+function renderAssistant(root, text) {
+  root.className = root.id === 'answer' ? 'answer-content rich-content' : root.className;
+  root.classList.remove('streaming-output');
+  root.innerHTML = markdownHtml(text);
+  root.classList.add('rich-content');
+  enhanceRichContent(root);
+}
 
 function showError(message = '') {
   $('#errorBox').textContent = message;
@@ -107,6 +157,8 @@ async function startCapture() {
   try {
     state.pipelines = await buildCaptureStream();
     state.active = true;
+    state.captureStartedAt = Date.now();
+    startCaptureTimer();
     state.pipelines.forEach(startSegmentRecorder);
     await window.escuta.setCaptureState(true);
     updateCaptureUI();
@@ -122,6 +174,7 @@ async function stopCapture() {
   state.pipelines.forEach(pipeline => {
     if (pipeline.recorder && pipeline.recorder.state !== 'inactive') {
       pipeline.recorder._containedSpeech = pipeline.speaking;
+      pipeline.recorder._forceAnswer = Boolean(state.settings.answerOnStop);
       pipeline.recorder.stop();
     }
   });
@@ -129,9 +182,22 @@ async function stopCapture() {
   state.streams = [];
   if (state.audioContext) await state.audioContext.close().catch(() => {});
   cancelAnimationFrame(state.animation);
+  clearInterval(state.timer);
   state.pipelines = []; state.audioContext = null;
   await window.escuta.setCaptureState(false);
   updateCaptureUI();
+}
+
+function startCaptureTimer() {
+  const elapsed = $('#captureElapsed');
+  elapsed.classList.remove('hidden');
+  const update = () => {
+    const total = Math.floor((Date.now() - state.captureStartedAt) / 1000);
+    elapsed.textContent = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+  };
+  update();
+  clearInterval(state.timer);
+  state.timer = setInterval(update, 1000);
 }
 
 function startSegmentRecorder(pipeline) {
@@ -150,10 +216,11 @@ function startSegmentRecorder(pipeline) {
   });
   recorder.addEventListener('stop', async () => {
     const containedSpeech = recorder._containedSpeech ?? pipeline.speaking;
+    const forceAnswer = Boolean(recorder._forceAnswer);
     const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
     if (containedSpeech && blob.size >= 250) {
       const bytes = await blob.arrayBuffer();
-      enqueueChunk(bytes, blob.type, pipeline.source);
+      enqueueChunk(bytes, blob.type, pipeline.source, forceAnswer);
     }
     pipeline.rotating = false;
     if (state.active) startSegmentRecorder(pipeline);
@@ -161,16 +228,17 @@ function startSegmentRecorder(pipeline) {
   recorder.start();
 }
 
-function rotateSegment(pipeline) {
+function rotateSegment(pipeline, forceAnswer = false) {
   if (!pipeline.recorder || pipeline.recorder.state !== 'recording' || pipeline.rotating) return;
   pipeline.rotating = true;
   pipeline.recorder._containedSpeech = pipeline.speaking;
+  pipeline.recorder._forceAnswer = forceAnswer;
   pipeline.recorder.stop();
 }
 
 const chunkQueue = [];
-async function enqueueChunk(bytes, mimeType, source) {
-  chunkQueue.push({ bytes, mimeType, source });
+async function enqueueChunk(bytes, mimeType, source, forceAnswer = false) {
+  chunkQueue.push({ bytes, mimeType, source, forceAnswer });
   if (state.busy) return;
   state.busy = true;
   while (chunkQueue.length) {
@@ -179,20 +247,27 @@ async function enqueueChunk(bytes, mimeType, source) {
       state.currentSttRequest = crypto.randomUUID();
       $('#cancelSttButton').classList.remove('hidden');
       const text = await window.escuta.transcribe({ bytes: chunk.bytes, mimeType: chunk.mimeType, language: state.settings.language, requestId: state.currentSttRequest });
-      if (text) await addTranscript(text, chunk.source);
+      if (text) await addTranscript(text, chunk.source, chunk.forceAnswer);
     } catch (error) { if (!/abort|interromp/i.test(error.message)) showError(error.message); }
     finally { state.currentSttRequest = null; $('#cancelSttButton').classList.add('hidden'); }
   }
   state.busy = false;
 }
 
-async function addTranscript(text, source) {
+function isLikelyQuestion(text) {
+  const normalized = text.trim().toLocaleLowerCase('pt-BR');
+  if (normalized.includes('?')) return true;
+  return /^(quem|qual|quais|quando|quanto|quantos|onde|como|por que|porque|o que|será que|você pode|vocês podem|pode|podemos|devo|devemos|what|who|when|where|why|how|can|could|would|should|do|does|did|is|are|will)\b/i.test(normalized);
+}
+
+async function addTranscript(text, source, forceAnswer = false) {
   const item = { id: crypto.randomUUID(), speaker: source === 'mic' ? 'Mic' : 'Áudio PC', source, text, at: new Date().toISOString() };
   state.history.push(item);
   await window.escuta.saveMemory(state.history);
   renderTranscript();
   if ($('#history').classList.contains('active-page')) renderHistory();
-  if (state.settings.autoAnswer) {
+  const automaticMatch = state.settings.autoAnswer && (!state.settings.questionsOnly || isLikelyQuestion(text));
+  if (forceAnswer || automaticMatch) {
     state.answerQueue.push(item);
     processAnswerQueue();
   }
@@ -207,18 +282,20 @@ async function processAnswerQueue() {
     $('#answer').textContent = state.answerQueue.length ? `Respondendo… (${state.answerQueue.length + 1} na fila)` : 'Respondendo…';
     try {
       state.currentAnswerRequest = crypto.randomUUID();
+      state.streamingText = '';
+      state.answerTarget = 'auto';
       $('#cancelAnswerButton').classList.remove('hidden');
       const answer = await window.escuta.answer({ transcript: item.text, history: state.history, focusText: `[${item.speaker}] ${item.text}`, requestId: state.currentAnswerRequest });
       item.answer = answer;
       await window.escuta.saveMemory(state.history);
-      $('#answer').className = 'answer-content';
-      $('#answer').textContent = answer || 'Sem resposta para este trecho.';
+      renderAssistant($('#answer'), answer || 'Sem resposta para este trecho.');
       $('#regenerateAnswer').classList.remove('hidden');
       if ($('#history').classList.contains('active-page')) renderHistory();
     } catch (error) {
       $('#answer').className = 'answer-content';
       $('#answer').textContent = /abort|interromp/i.test(error.message) ? 'Resposta interrompida.' : `Não consegui responder: ${error.message}`;
     } finally {
+      $('#answer').classList.remove('streaming-output');
       state.currentAnswerRequest = null;
       $('#cancelAnswerButton').classList.add('hidden');
     }
@@ -239,7 +316,8 @@ function renderTranscript() {
 }
 
 function renderHistory() {
-  $('#historyList').innerHTML = state.history.length ? [...state.history].reverse().map(item => `<article class="history-item ${state.selectedHistory.has(item.id) ? 'selected' : ''}" data-history-id="${escapeHtml(item.id)}"><input class="history-check" type="checkbox" ${state.selectedHistory.has(item.id) ? 'checked' : ''} tabindex="-1"><div class="history-head"><span class="source-badge ${item.source === 'mic' ? 'source-mic' : 'source-pc'}">${escapeHtml(item.speaker)}</span><time>${new Date(item.at).toLocaleString()}</time></div><p>${escapeHtml(item.text)}</p>${item.answer ? `<div class="history-answer"><div><b>Resposta da IA</b><button class="inline-regenerate" data-regenerate-id="${escapeHtml(item.id)}">Regenerar</button></div>${escapeHtml(item.answer)}</div>` : ''}</article>`).join('') : '<div class="empty-state"><p>Nenhuma transcrição na memória.</p></div>';
+  $('#historyList').innerHTML = state.history.length ? [...state.history].reverse().map(item => `<article class="history-item ${state.selectedHistory.has(item.id) ? 'selected' : ''}" data-history-id="${escapeHtml(item.id)}"><input class="history-check" type="checkbox" ${state.selectedHistory.has(item.id) ? 'checked' : ''} tabindex="-1"><div class="history-head"><span class="source-badge ${item.source === 'mic' ? 'source-mic' : 'source-pc'}">${escapeHtml(item.speaker)}</span><time>${new Date(item.at).toLocaleString()}</time></div><p>${escapeHtml(item.text)}</p>${item.answer ? `<div class="history-answer"><div><b>Resposta da IA</b><button class="inline-regenerate" data-regenerate-id="${escapeHtml(item.id)}">Regenerar</button></div><div class="rich-content">${markdownHtml(item.answer)}</div></div>` : ''}</article>`).join('') : '<div class="empty-state"><p>Nenhuma transcrição na memória.</p></div>';
+  enhanceRichContent($('#historyList'));
   updateHistorySelection();
 }
 
@@ -258,23 +336,25 @@ async function answerSelectedHistory() {
   const panel = $('#historySelectionAnswer');
   panel.classList.remove('hidden');
   panel.classList.add('loading');
-  panel.querySelector('p').textContent = 'Pensando com toda a memória da conversa…';
+  panel.querySelector('.selection-answer-content').textContent = 'Pensando com toda a memória da conversa…';
   $('#answerSelection').disabled = true;
   try {
     state.currentAnswerRequest = crypto.randomUUID();
+    state.streamingText = '';
+    state.answerTarget = 'selection';
     $('#cancelAnswerButton').classList.remove('hidden');
     const answer = await window.escuta.answer({ transcript: selected.at(-1).text, history: state.history, focusText, customPrompt, requestId: state.currentAnswerRequest });
     selected.at(-1).answer = answer;
     await window.escuta.saveMemory(state.history);
     panel.classList.remove('loading');
-    panel.querySelector('p').textContent = answer;
-    $('#answer').className = 'answer-content';
-    $('#answer').textContent = answer;
+    renderAssistant(panel.querySelector('.selection-answer-content'), answer);
+    renderAssistant($('#answer'), answer);
     renderHistory();
   } catch (error) {
     panel.classList.remove('loading');
-    panel.querySelector('p').textContent = /abort|interromp/i.test(error.message) ? 'Resposta interrompida.' : `Não consegui responder: ${error.message}`;
+    panel.querySelector('.selection-answer-content').textContent = /abort|interromp/i.test(error.message) ? 'Resposta interrompida.' : `Não consegui responder: ${error.message}`;
   } finally {
+    panel.querySelector('.selection-answer-content').classList.remove('streaming-output');
     state.currentAnswerRequest = null;
     $('#cancelAnswerButton').classList.add('hidden');
     $('#answerSelection').disabled = false;
@@ -289,6 +369,7 @@ function updateCaptureUI() {
   $('#statusPill').classList.toggle('live', state.active);
   $('#statusPill span').textContent = state.active ? 'Ouvindo agora' : 'Pausado';
   $('.capture-card').classList.toggle('listening', state.active);
+  $('#captureElapsed').classList.toggle('hidden', !state.active);
   $$('.mode').forEach(button => button.disabled = state.active);
 }
 
@@ -305,7 +386,11 @@ async function loadSettings() {
   $('#technicalVocabulary').value = state.settings.technicalVocabulary || '';
   $('#pauseDuration').value = String(state.settings.pauseDuration || 900);
   $('#shortcut').value = state.settings.shortcut;
+  $('#responseShortcut').value = state.settings.responseShortcut || 'CommandOrControl+Shift+Enter';
   $('#autoAnswer').checked = state.settings.autoAnswer;
+  $('#questionsOnly').checked = Boolean(state.settings.questionsOnly);
+  $('#answerOnStop').checked = state.settings.answerOnStop !== false;
+  $('#minimizeToTray').checked = state.settings.minimizeToTray !== false;
   $('#answerProvider').value = state.settings.answerProvider || 'openai';
   $('#responseQuality').value = state.settings.responseQuality || 'balanced';
   $('#ollamaUrl').value = state.settings.ollamaUrl || 'http://127.0.0.1:11434';
@@ -362,10 +447,15 @@ async function loadOllamaModels(preferredModel = $('#ollamaModel').value) {
 }
 
 $$('.nav-item').forEach(button => button.addEventListener('click', () => navigate(button.dataset.page)));
+$$('.settings-tab').forEach(button => button.addEventListener('click', () => {
+  $$('.settings-tab').forEach(tab => tab.classList.toggle('active', tab === button));
+  $$('.settings-pane').forEach(pane => pane.classList.toggle('active', pane.dataset.settingsPane === button.dataset.settingsTab));
+}));
 $$('.mode').forEach(button => button.addEventListener('click', () => { state.mode = button.dataset.mode; $$('.mode').forEach(item => item.classList.toggle('selected', item === button)); }));
 $('#captureButton').addEventListener('click', () => state.active ? stopCapture() : startCapture());
 $('#clearButton').addEventListener('click', async () => { state.history = []; state.selectedHistory.clear(); await window.escuta.clearMemory(); renderTranscript(); renderHistory(); $('#answer').className = 'empty-state'; $('#answer').innerHTML = '<div class="empty-icon spark">✦</div><p>Memória apagada</p><small>A próxima fala iniciará um novo contexto.</small>'; });
 $('#historyList').addEventListener('click', event => {
+  if (event.target.closest('a, .copy-code')) return;
   const regenerate = event.target.closest('[data-regenerate-id]');
   if (regenerate) {
     event.stopPropagation();
@@ -417,14 +507,34 @@ window.escuta.onCodexLoginOutput(text => {
   output.scrollTop = output.scrollHeight;
   if (/Login concluído/.test(text)) refreshCodexStatus();
 });
+window.escuta.onAnswerDelta(({ requestId, delta }) => {
+  if (requestId !== state.currentAnswerRequest) return;
+  state.streamingText += delta;
+  const target = state.answerTarget === 'selection'
+    ? $('#historySelectionAnswer .selection-answer-content')
+    : $('#answer');
+  target.classList.add('streaming-output');
+  target.textContent = state.streamingText;
+  target.scrollTop = target.scrollHeight;
+});
 $('#settingsForm').addEventListener('submit', async event => {
   event.preventDefault();
-  const result = await window.escuta.saveSettings({ apiKey: $('#apiKey').value, language: $('#language').value, sttQuality: $('#sttQuality').value, technicalVocabulary: $('#technicalVocabulary').value.trim(), pauseDuration: Number($('#pauseDuration').value), shortcut: $('#shortcut').value, answerProvider: $('#answerProvider').value, responseQuality: $('#responseQuality').value, ollamaUrl: $('#ollamaUrl').value.trim(), ollamaModel: $('#ollamaModel').value.trim(), autoAnswer: $('#autoAnswer').checked, launchAtLogin: $('#launchAtLogin').checked, systemPrompt: $('#systemPrompt').value });
+  const result = await window.escuta.saveSettings({ apiKey: $('#apiKey').value, language: $('#language').value, sttQuality: $('#sttQuality').value, technicalVocabulary: $('#technicalVocabulary').value.trim(), pauseDuration: Number($('#pauseDuration').value), shortcut: $('#shortcut').value, responseShortcut: $('#responseShortcut').value, answerProvider: $('#answerProvider').value, responseQuality: $('#responseQuality').value, ollamaUrl: $('#ollamaUrl').value.trim(), ollamaModel: $('#ollamaModel').value.trim(), autoAnswer: $('#autoAnswer').checked, questionsOnly: $('#questionsOnly').checked, answerOnStop: $('#answerOnStop').checked, minimizeToTray: $('#minimizeToTray').checked, launchAtLogin: $('#launchAtLogin').checked, systemPrompt: $('#systemPrompt').value });
   $('#apiKey').value = '';
-  $('#saveMessage').textContent = result.ok === false ? result.error : 'Ajustes salvos.';
+  $('#saveMessage').textContent = result.ok === false ? result.error : result.responseShortcutOk === false ? 'Ajustes salvos, mas o atalho de resposta já está em uso.' : 'Ajustes salvos.';
   await loadSettings();
 });
-window.escuta.onCaptureCommand(command => command === 'start' ? startCapture() : stopCapture());
+window.escuta.onCaptureCommand(command => {
+  if (command === 'answer-now') {
+    if (state.active) state.pipelines.forEach(pipeline => rotateSegment(pipeline, true));
+    else {
+      const last = state.history.at(-1);
+      if (last && !state.answering) { state.answerQueue.push(last); processAnswerQueue(); }
+    }
+    return;
+  }
+  command === 'start' ? startCapture() : stopCapture();
+});
 async function initialize() {
   renderBars();
   state.history = await window.escuta.getMemory();
@@ -435,8 +545,7 @@ async function initialize() {
   renderHistory();
   const lastAnswer = [...state.history].reverse().find(item => item.answer)?.answer;
   if (lastAnswer) {
-    $('#answer').className = 'answer-content';
-    $('#answer').textContent = lastAnswer;
+    renderAssistant($('#answer'), lastAnswer);
   }
   await loadSettings();
 }

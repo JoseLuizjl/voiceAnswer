@@ -18,6 +18,11 @@ contextBridge.exposeInMainWorld('escuta', {
   transcribe: (payload) => ipcRenderer.invoke('audio:transcribe', payload),
   answer: (payload) => ipcRenderer.invoke('ai:answer', payload),
   cancelRequest: (requestId) => ipcRenderer.invoke('request:cancel', requestId),
+  onAnswerDelta: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('ai:answer-delta', listener);
+    return () => ipcRenderer.removeListener('ai:answer-delta', listener);
+  },
   onCaptureCommand: (callback) => {
     const listener = (_event, command) => callback(command);
     ipcRenderer.on('capture-command', listener);

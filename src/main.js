@@ -9,6 +9,9 @@ let capturing = false;
 let activeShortcut = 'CommandOrControl+Shift+Space';
 let codexLoginProcess;
 const activeRequests = new Map();
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!hasSingleInstanceLock) app.quit();
 
 const configPath = () => path.join(app.getPath('userData'), 'settings.json');
 const memoryPath = () => path.join(app.getPath('userData'), 'conversation-memory.json');
@@ -16,6 +19,7 @@ const memoryPath = () => path.join(app.getPath('userData'), 'conversation-memory
 function loadSettings() {
   const defaults = {
     shortcut: activeShortcut,
+    responseShortcut: 'CommandOrControl+Shift+Enter',
     language: 'pt',
     transcribeModel: 'gpt-transcribe',
     sttQuality: 'high',
@@ -25,6 +29,9 @@ function loadSettings() {
     ollamaUrl: 'http://127.0.0.1:11434',
     ollamaModel: 'llama3.2',
     autoAnswer: true,
+    questionsOnly: false,
+    answerOnStop: true,
+    minimizeToTray: true,
     pauseDuration: 900,
     launchAtLogin: false,
     systemPrompt: 'Responda em português, de forma clara e curta. Use apenas o contexto transcrito. Se não houver pergunta, faça um resumo útil em uma frase.'
@@ -92,6 +99,14 @@ function registerShortcut(accelerator) {
   return { ok: true, shortcut: accelerator };
 }
 
+function registerResponseShortcut(accelerator) {
+  if (!accelerator || !globalShortcut.register(accelerator, () => {
+    send('capture-command', 'answer-now');
+    mainWindow?.show();
+  })) return false;
+  return true;
+}
+
 function trayIcon() {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" rx="9" fill="#5b5cf0"/><path d="M16 7a4 4 0 0 0-4 4v5a4 4 0 0 0 8 0v-5a4 4 0 0 0-4-4Zm-7 9a7 7 0 0 0 14 0h-2a5 5 0 0 1-10 0H9Zm6 7v3h2v-3h-2Z" fill="white"/></svg>`;
   return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
@@ -109,6 +124,7 @@ function updateTrayMenu() {
 }
 
 function createWindow() {
+  const startHidden = process.argv.includes('--hidden');
   mainWindow = new BrowserWindow({
     width: 1180,
     height: 780,
@@ -116,6 +132,7 @@ function createWindow() {
     minHeight: 650,
     backgroundColor: '#0e1018',
     title: 'Escuta AI',
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -125,6 +142,13 @@ function createWindow() {
     }
   });
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
+  mainWindow.once('ready-to-show', () => { if (!startHidden) mainWindow.show(); });
+  mainWindow.on('minimize', event => {
+    if (loadSettings().minimizeToTray) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
   mainWindow.on('close', (event) => {
     if (!app.isQuitting) {
       event.preventDefault();
@@ -160,14 +184,22 @@ app.whenReady().then(() => {
 
   createWindow();
   tray = new Tray(trayIcon());
+  tray.on('click', () => mainWindow.isVisible() ? mainWindow.hide() : mainWindow.show());
   tray.on('double-click', () => mainWindow.show());
   updateTrayMenu();
   registerShortcut(activeShortcut);
+  registerResponseShortcut(settings.responseShortcut);
 });
 
 app.on('window-all-closed', () => {});
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('activate', () => mainWindow?.show());
+app.on('second-instance', () => {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+});
 
 ipcMain.handle('settings:get', () => {
   const settings = loadSettings();
@@ -184,8 +216,10 @@ ipcMain.handle('settings:save', (_event, payload) => {
   const saved = saveSettings(clean);
   app.setLoginItemSettings({ openAtLogin: Boolean(saved.launchAtLogin), args: ['--hidden'] });
   const shortcutResult = registerShortcut(saved.shortcut || activeShortcut);
+  const responseShortcut = saved.responseShortcut || 'CommandOrControl+Shift+Enter';
+  const responseShortcutOk = registerResponseShortcut(responseShortcut);
   saveSettings({ shortcut: shortcutResult.shortcut });
-  return { ...saved, ...shortcutResult, hasApiKey: Boolean(readApiKey()) };
+  return { ...saved, ...shortcutResult, responseShortcutOk, hasApiKey: Boolean(readApiKey()) };
 });
 
 ipcMain.handle('capture:set-state', (_event, value) => {
@@ -339,7 +373,7 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
             { role: 'system', content: assistantInstructions },
             ...conversation
           ],
-          stream: false,
+          stream: true,
           keep_alive: '30m',
           options: {
             temperature: quality === 'quality' ? 0.1 : 0.2,
@@ -348,9 +382,28 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
           }
         })
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || `Ollama respondeu com status ${response.status}.`);
-      return data.message?.content?.trim() || '';
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || `Ollama respondeu com status ${response.status}.`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let answer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const data = JSON.parse(line);
+          const delta = data.message?.content || '';
+          if (delta) { answer += delta; _event.sender.send('ai:answer-delta', { requestId, delta }); }
+        }
+        if (done) break;
+      }
+      return answer.trim();
     } catch (error) {
       if (error.name === 'AbortError') throw new Error('O Ollama demorou mais de 2 minutos para responder.');
       if (error.cause?.code === 'ECONNREFUSED' || error.message === 'fetch failed') {
@@ -383,10 +436,12 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
     quality: { model: 'gpt-5.6-sol', effort: 'medium', maxTokens: 650 }
   }[quality] || { model: 'gpt-5.6-terra', effort: 'low', maxTokens: 400 };
   try {
-    const result = await openAI('responses', {
+    const key = readApiKey();
+    if (!key) throw new Error('Configure sua chave da OpenAI em Ajustes.');
+    const response = await fetch('https://api.openai.com/v1/responses', {
       method: 'POST',
       signal: requestController.signal,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
       model: openAIProfile.model,
       instructions: assistantInstructions,
@@ -394,10 +449,36 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
       reasoning: { effort: openAIProfile.effort },
       text: { verbosity: quality === 'quality' ? 'medium' : 'low' },
       max_output_tokens: openAIProfile.maxTokens,
-      store: false
+      store: false,
+      stream: true,
+      prompt_cache_key: 'escuta-ai-conversation'
       })
     });
-    return result.output_text || result.output?.flatMap(x => x.content || []).find(x => x.type === 'output_text')?.text || '';
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error?.message || `Falha na OpenAI (${response.status}).`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let answer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() || '';
+      for (const eventBlock of events) {
+        const dataLine = eventBlock.split('\n').find(line => line.startsWith('data: '));
+        if (!dataLine || dataLine === 'data: [DONE]') continue;
+        const data = JSON.parse(dataLine.slice(6));
+        if (data.type === 'response.output_text.delta' && data.delta) {
+          answer += data.delta;
+          _event.sender.send('ai:answer-delta', { requestId, delta: data.delta });
+        }
+      }
+      if (done) break;
+    }
+    return answer.trim();
   } finally {
     if (requestId) activeRequests.delete(requestId);
   }

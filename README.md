@@ -73,7 +73,19 @@ Transcrição e geração de respostas usam filas independentes: um modelo local
 
 Durante uma requisição, **Interromper STT** aborta a transcrição atual e **Interromper** cancela a resposta OpenAI/Ollama ou encerra o processo Codex. **Regenerar** pede uma nova resposta para a mesma fala usando a memória atual.
 
+As respostas são armazenadas como texto UTF-8 e renderizadas com Markdown seguro. Há suporte a títulos, listas, links, tabelas, citações, código inline, blocos de código com destaque de sintaxe e botão de cópia. Fórmulas LaTeX usam KaTeX com `$...$`, `$$...$$`, `\\(...\\)` e `\\[...\\]`. O HTML gerado é sanitizado com DOMPurify antes de ser exibido.
+
+As respostas automáticas podem ser desativadas ou limitadas somente a perguntas. O detector considera pontuação e palavras interrogativas em português e inglês. O atalho configurável **Responder agora** fecha o trecho atual, envia-o para a fila de respostas e continua a captura em um novo trecho. Um cronômetro mostra o tempo total da captura; a opção **Responder ao parar** força a resposta do último trecho ao encerrar.
+
+Os Ajustes são divididos em **Geral**, **IA e transcrição** e **Atalhos**. Na aba Atalhos, o usuário pode alterar tanto o comando global de captura quanto o comando Responder agora; conflitos com atalhos já usados pelo sistema são informados ao salvar.
+
+## Segundo plano
+
+Fechar a janela mantém o processo na bandeja; minimizar também oculta a janela quando **Minimizar para a bandeja** está ativo. Captura, STT, cronômetro e filas continuam funcionando porque o throttling de segundo plano do Chromium está desativado. O menu da bandeja permite abrir, iniciar/parar captura e sair de verdade. Com **Iniciar com o sistema**, o aplicativo abre usando `--hidden`. Apenas uma instância pode rodar por vez.
+
 As respostas possuem três perfis. Na OpenAI, **Rápida** usa `gpt-5.6-luna`, **Equilibrada** usa `gpt-5.6-terra` e **Melhor qualidade** usa `gpt-5.6-sol`. No Ollama, o perfil controla temperatura, janela de contexto e tamanho máximo da resposta; `keep_alive` mantém o modelo carregado por 30 minutos para reduzir a latência entre falas.
+
+OpenAI e Ollama enviam respostas por streaming, exibindo texto UTF-8 à medida que os tokens chegam. Ao concluir, o texto é renderizado como Markdown, código e LaTeX. A OpenAI recebe uma chave estável de cache de prompt para reaproveitar o prefixo repetido da memória da conversa.
 
 ## ChatGPT subscription (Codex OAuth)
 

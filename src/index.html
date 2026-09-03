@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'">
   <title>Escuta AI</title>
+  <link rel="stylesheet" href="vendor/highlight-theme.css">
+  <link rel="stylesheet" href="vendor/katex/katex.css">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -32,7 +34,7 @@
         <div class="capture-card">
           <div id="visualizer" class="visualizer"></div>
           <button id="captureButton" class="capture-button"><span class="mic">●</span><span>Iniciar captura</span></button>
-          <p id="captureHint">ou use <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Espaço</kbd></p>
+          <p id="captureHint">ou use <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Espaço</kbd></p><span id="captureElapsed" class="capture-elapsed hidden">00:00</span>
           <div id="errorBox" class="error hidden"></div>
         </div>
 
@@ -56,35 +58,34 @@
           <div class="prompt-presets"><button type="button" data-prompt="Resuma os pontos principais de forma objetiva.">Resumir</button><button type="button" data-prompt="Liste todas as tarefas, decisões e próximos passos mencionados.">Extrair tarefas</button><button type="button" data-prompt="Responda diretamente à pergunta presente no trecho selecionado.">Responder pergunta</button><button type="button" data-prompt="Explique o trecho de maneira simples e didática.">Explicar</button></div>
           <div class="history-toolbar"><button id="selectAllHistory" class="secondary" type="button">Selecionar tudo</button><span id="selectionCount">Nenhuma fala selecionada</span><button id="answerSelection" class="primary" type="button" disabled>Aplicar prompt e responder</button></div>
         </div>
-        <div id="historySelectionAnswer" class="selection-answer hidden"><div><span class="spark">✦</span><b>Resposta sobre a seleção</b></div><p></p></div>
+        <div id="historySelectionAnswer" class="selection-answer hidden"><div><span class="spark">✦</span><b>Resposta sobre a seleção</b></div><div class="selection-answer-content"></div></div>
         <div id="historyList" class="history-list"></div>
       </section>
 
       <section id="settings" class="page"><header><div><p class="eyebrow">PREFERÊNCIAS</p><h1>Ajustes</h1><p class="subtitle">Captura, modelos e comportamento.</p></div></header>
         <form id="settingsForm" class="settings-card">
-          <label>Chave da OpenAI para transcrição <span id="keyStatus"></span><input id="apiKey" type="password" autocomplete="off" placeholder="sk-... (deixe vazio para manter a atual)"></label>
-          <div class="two-columns"><label>Idioma<select id="language"><option value="pt">Português</option><option value="en">English</option><option value="es">Español</option><option value="auto">Detectar automaticamente</option></select></label><label>Atalho global<input id="shortcut" type="text" value="CommandOrControl+Shift+Space"></label></div>
-          <label>Qualidade da transcrição<select id="sttQuality"><option value="high">Alta precisão — recomendado</option><option value="fast">Mais rápida e econômica</option></select></label>
-          <label>Vocabulário técnico <small class="label-help">Nomes, produtos, siglas e termos em inglês, separados por vírgula.</small><textarea id="technicalVocabulary" rows="3" placeholder="Ex.: Kubernetes, PostgreSQL, TypeScript, AWS, CI/CD, OAuth, Acme Corp"></textarea></label>
-          <label>Separar fala após uma pausa de<select id="pauseDuration"><option value="600">0,6 segundo — cortes rápidos</option><option value="900">0,9 segundo — recomendado</option><option value="1300">1,3 segundos — frases longas</option><option value="1800">1,8 segundos — poucos cortes</option></select></label>
-          <div class="provider-box">
-            <label>Provedor das respostas<select id="answerProvider"><option value="ollama">Ollama — local</option><option value="openai">OpenAI API</option><option value="codex">ChatGPT subscription — Codex OAuth</option></select></label>
-            <label>Qualidade das respostas<select id="responseQuality"><option value="fast">Rápida</option><option value="balanced">Equilibrada — recomendado</option><option value="quality">Melhor qualidade</option></select></label>
-            <div id="ollamaSettings" class="two-columns">
-              <label>Endereço do Ollama<input id="ollamaUrl" type="url" placeholder="http://127.0.0.1:11434"></label>
-              <label>Modelo instalado<span class="model-picker"><select id="ollamaModel"><option value="">Carregando modelos…</option></select><button id="refreshModels" type="button" class="refresh-button" title="Atualizar modelos">↻</button></span></label>
-            </div>
-            <p id="ollamaHelp" class="field-help">O Ollama responde ao texto transcrito. <span id="modelStatus">Consultando modelos instalados…</span></p>
-            <div id="codexSettings" class="codex-settings hidden"><div><b>Conta ChatGPT</b><span id="codexStatus">Verificando…</span></div><button id="codexLogin" type="button" class="secondary">Conectar conta</button><pre id="codexLoginOutput" class="hidden"></pre></div>
+          <div class="settings-tabs" role="tablist"><button type="button" class="settings-tab active" data-settings-tab="general">Geral</button><button type="button" class="settings-tab" data-settings-tab="ai">IA e transcrição</button><button type="button" class="settings-tab" data-settings-tab="shortcuts">Atalhos</button></div>
+          <div class="settings-pane active" data-settings-pane="general">
+            <div class="settings-section"><h2>Comportamento</h2><label class="switch-row"><span><b>Responder automaticamente</b><small>Gera uma resposta para cada trecho transcrito.</small></span><input id="autoAnswer" type="checkbox" checked></label><label class="switch-row"><span><b>Responder somente perguntas</b><small>Ignora comentários e responde apenas falas interrogativas.</small></span><input id="questionsOnly" type="checkbox"></label><label class="switch-row"><span><b>Responder ao parar</b><small>Responde o último trecho quando a captura é encerrada.</small></span><input id="answerOnStop" type="checkbox" checked></label><label class="switch-row"><span><b>Minimizar para a bandeja</b><small>Continua capturando mesmo sem a janela aberta.</small></span><input id="minimizeToTray" type="checkbox" checked></label><label class="switch-row"><span><b>Iniciar com o sistema</b><small>Abre oculto e fica disponível na bandeja.</small></span><input id="launchAtLogin" type="checkbox"></label></div>
+            <div class="settings-section"><h2>Detecção de fala</h2><div class="two-columns"><label>Idioma<select id="language"><option value="pt">Português</option><option value="en">English</option><option value="es">Español</option><option value="auto">Detectar automaticamente</option></select></label><label>Separar após uma pausa de<select id="pauseDuration"><option value="600">0,6 segundo</option><option value="900">0,9 segundo — recomendado</option><option value="1300">1,3 segundos</option><option value="1800">1,8 segundos</option></select></label></div></div>
           </div>
-          <label class="switch-row"><span><b>Responder automaticamente</b><small>Gera uma resposta para cada trecho transcrito.</small></span><input id="autoAnswer" type="checkbox" checked></label>
-          <label class="switch-row"><span><b>Iniciar com o sistema</b><small>Mantém o Escuta AI disponível na bandeja.</small></span><input id="launchAtLogin" type="checkbox"></label>
-          <label>System Prompt global <small class="label-help">Aplicado a todas as respostas automáticas e manuais.</small><textarea id="systemPrompt" rows="4"></textarea></label>
+          <div class="settings-pane" data-settings-pane="ai">
+            <div class="settings-section"><h2>Transcrição</h2><label>Chave da OpenAI <span id="keyStatus"></span><input id="apiKey" type="password" autocomplete="off" placeholder="sk-... (vazio mantém a atual)"></label><label>Qualidade<select id="sttQuality"><option value="high">Alta precisão — recomendado</option><option value="fast">Mais rápida e econômica</option></select></label><label>Vocabulário técnico <small class="label-help">Nomes, produtos e siglas, separados por vírgula.</small><textarea id="technicalVocabulary" rows="3" placeholder="Kubernetes, TypeScript, AWS, OAuth"></textarea></label></div>
+            <div class="settings-section"><h2>Respostas</h2><div class="provider-box"><label>Provedor<select id="answerProvider"><option value="ollama">Ollama — local</option><option value="openai">OpenAI API</option><option value="codex">ChatGPT subscription — Codex OAuth</option></select></label><label>Qualidade<select id="responseQuality"><option value="fast">Rápida</option><option value="balanced">Equilibrada — recomendado</option><option value="quality">Melhor qualidade</option></select></label><div id="ollamaSettings" class="two-columns"><label>Endereço do Ollama<input id="ollamaUrl" type="url" placeholder="http://127.0.0.1:11434"></label><label>Modelo<span class="model-picker"><select id="ollamaModel"><option value="">Carregando…</option></select><button id="refreshModels" type="button" class="refresh-button" title="Atualizar modelos">↻</button></span></label></div><p id="ollamaHelp" class="field-help"><span id="modelStatus">Consultando modelos…</span></p><div id="codexSettings" class="codex-settings hidden"><div><b>Conta ChatGPT</b><span id="codexStatus">Verificando…</span></div><button id="codexLogin" type="button" class="secondary">Conectar conta</button><pre id="codexLoginOutput" class="hidden"></pre></div></div><label>System Prompt global<textarea id="systemPrompt" rows="4"></textarea></label></div>
+          </div>
+          <div class="settings-pane" data-settings-pane="shortcuts">
+            <div class="settings-section"><h2>Atalhos globais</h2><p class="section-help">Funcionam mesmo quando o Escuta AI está minimizado.</p><label>Iniciar ou parar captura<input id="shortcut" type="text" value="CommandOrControl+Shift+Space"><small class="label-help">Padrão: Ctrl + Shift + Espaço</small></label><label>Responder agora<input id="responseShortcut" type="text" value="CommandOrControl+Shift+Enter"><small class="label-help">Fecha e responde o trecho atual sem parar a captura.</small></label><div class="shortcut-format"><b>Formato</b><code>CommandOrControl+Shift+Space</code><span>Use nomes como Control, Shift, Alt, Command e letras.</span></div></div>
+          </div>
           <div class="form-actions"><span id="saveMessage"></span><button type="submit" class="primary">Salvar ajustes</button></div>
         </form>
       </section>
     </main>
   </div>
+  <script src="vendor/dompurify.js"></script>
+  <script src="vendor/marked.js"></script>
+  <script src="vendor/highlight.js"></script>
+  <script src="vendor/katex/katex.js"></script>
+  <script src="vendor/katex/auto-render.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>
