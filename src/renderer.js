@@ -94,27 +94,35 @@ function detectPause(pipeline) {
   const now = performance.now();
   // O ruído de fundo varia muito entre microfones e áudio comprimido de chamadas.
   // Um piso adaptativo preserva vozes baixas sem disparar continuamente com ruído.
-  if (!pipeline.speaking) pipeline.noiseFloor = pipeline.noiseFloor * .97 + rms * .03;
-  const threshold = Math.min(.045, Math.max(.007, pipeline.noiseFloor * 2.2));
+  // Recalibra devagar antes da primeira fala; assim o ruído do microfone não
+  // vira uma fala e uma palavra curta não eleva o limiar de uma vez.
+  if (!pipeline.speaking) pipeline.noiseFloor = pipeline.noiseFloor * .98 + Math.min(rms, .03) * .02;
+  // O limite anterior descartava microfones de ganho baixo antes mesmo de o
+  // áudio chegar ao Whisper. Mantemos a adaptação ao ruído, mas aceitamos fala
+  // baixa para não perder trechos inteiros.
+  const threshold = Math.min(.03, Math.max(.0018, pipeline.noiseFloor * 1.45));
   const voiceDetected = rms > threshold;
 
   if (voiceDetected) {
     pipeline.voiceFrames += 1;
-    if (pipeline.voiceFrames >= 2) pipeline.speaking = true;
+    if (pipeline.voiceFrames >= 1) { pipeline.speaking = true; pipeline.hasSpeech = true; }
     pipeline.silenceStarted = null;
   } else if (pipeline.speaking) {
     pipeline.voiceFrames = 0;
     if (!pipeline.silenceStarted) pipeline.silenceStarted = now;
-    if (now - pipeline.silenceStarted >= Number(state.settings.pauseDuration || 900)) rotateSegment(pipeline);
+    const pause = Math.max(500, Number(state.settings?.pauseDuration || 900));
+    if (now - pipeline.silenceStarted >= pause && now - pipeline.segmentStarted >= 700) rotateSegment(pipeline);
   } else {
     pipeline.voiceFrames = 0;
   }
 
   // Impede arquivos excessivamente longos quando não há uma pausa clara.
-  if (pipeline.speaking && now - pipeline.segmentStarted >= 30000) rotateSegment(pipeline);
+  // O Whisper local trabalha por lote: limitar cada trecho mantém a fila curta
+  // e permite que a transcrição/atalho "Responder agora" acompanhem a conversa.
+  if (pipeline.hasSpeech && now - pipeline.segmentStarted >= 7000) rotateSegment(pipeline);
   // Descarta e renova gravações de silêncio para que uma fala após muito tempo
   // parada não gere um arquivo enorme ou ultrapasse limites da API.
-  if (!pipeline.speaking && now - pipeline.segmentStarted >= 15000) rotateSegment(pipeline);
+  if (!pipeline.speaking && now - pipeline.segmentStarted >= 10000) rotateSegment(pipeline);
 }
 
 async function systemStream() {
@@ -136,9 +144,10 @@ async function buildCaptureStream() {
   state.audioContext = new AudioContext();
   return sources.map(item => {
     const analyser = state.audioContext.createAnalyser();
-    analyser.fftSize = 128;
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.2;
     state.audioContext.createMediaStreamSource(item.stream).connect(analyser);
-    return { ...item, analyser, frequencyData: new Uint8Array(analyser.frequencyBinCount), timeData: new Uint8Array(analyser.fftSize), recorder: null, speaking: false, silenceStarted: null, segmentStarted: 0, rotating: false, noiseFloor: .004, voiceFrames: 0 };
+    return { ...item, analyser, frequencyData: new Uint8Array(analyser.frequencyBinCount), timeData: new Uint8Array(analyser.fftSize), recorder: null, speaking: false, hasSpeech: false, silenceStarted: null, segmentStarted: 0, rotating: false, noiseFloor: .004, voiceFrames: 0 };
   });
 }
 
@@ -149,9 +158,8 @@ function preferredMimeType() {
 async function startCapture() {
   if (state.active) return;
   showError();
-  if (!state.settings?.hasApiKey) {
-    navigate('settings');
-    showError('Configure uma chave da OpenAI antes de iniciar.');
+  if (state.settings?.sttProvider === 'openai' && !state.settings?.hasApiKey) {
+    showError('Configure uma chave da OpenAI em Ajustes antes de iniciar a transcrição.');
     return;
   }
   try {
@@ -173,7 +181,7 @@ async function stopCapture() {
   state.active = false;
   state.pipelines.forEach(pipeline => {
     if (pipeline.recorder && pipeline.recorder.state !== 'inactive') {
-      pipeline.recorder._containedSpeech = pipeline.speaking;
+      pipeline.recorder._containedSpeech = pipeline.hasSpeech;
       pipeline.recorder._forceAnswer = Boolean(state.settings.answerOnStop);
       pipeline.recorder.stop();
     }
@@ -208,6 +216,7 @@ function startSegmentRecorder(pipeline) {
   pipeline.recorder = recorder;
   pipeline.segmentStarted = performance.now();
   pipeline.speaking = false;
+  pipeline.hasSpeech = false;
   pipeline.silenceStarted = null;
   pipeline.voiceFrames = 0;
 
@@ -215,12 +224,17 @@ function startSegmentRecorder(pipeline) {
     if (event.data.size) chunks.push(event.data);
   });
   recorder.addEventListener('stop', async () => {
-    const containedSpeech = recorder._containedSpeech ?? pipeline.speaking;
+    const containedSpeech = recorder._containedSpeech ?? pipeline.hasSpeech;
     const forceAnswer = Boolean(recorder._forceAnswer);
     const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
-    if (containedSpeech && blob.size >= 250) {
-      const bytes = await blob.arrayBuffer();
-      enqueueChunk(bytes, blob.type, pipeline.source, forceAnswer);
+    // Ao encerrar manualmente, envia também uma fala de volume muito baixo;
+    // o Whisper decide se o trecho está realmente vazio.
+    if ((containedSpeech || forceAnswer) && blob.size >= 250) {
+      try {
+        const localStt = state.settings?.sttProvider === 'local';
+        const bytes = localStt ? await blobToWhisperWav(blob) : await blob.arrayBuffer();
+        enqueueChunk(bytes, localStt ? 'audio/wav' : blob.type, pipeline.source, forceAnswer);
+      } catch (error) { showError('Não foi possível preparar o áudio para transcrição local.'); }
     }
     pipeline.rotating = false;
     if (state.active) startSegmentRecorder(pipeline);
@@ -231,14 +245,44 @@ function startSegmentRecorder(pipeline) {
 function rotateSegment(pipeline, forceAnswer = false) {
   if (!pipeline.recorder || pipeline.recorder.state !== 'recording' || pipeline.rotating) return;
   pipeline.rotating = true;
-  pipeline.recorder._containedSpeech = pipeline.speaking;
+  pipeline.recorder._containedSpeech = pipeline.hasSpeech;
   pipeline.recorder._forceAnswer = forceAnswer;
   pipeline.recorder.stop();
 }
 
 const chunkQueue = [];
+
+function wavBytes(audioBuffer) {
+  const samples = audioBuffer.getChannelData(0);
+  const bytes = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(bytes);
+  const write = (offset, text) => [...text].forEach((char, index) => view.setUint8(offset + index, char.charCodeAt(0)));
+  write(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); write(8, 'WAVE'); write(12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, audioBuffer.sampleRate, true); view.setUint32(28, audioBuffer.sampleRate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true); write(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  samples.forEach((sample, index) => view.setInt16(44 + index * 2, Math.max(-1, Math.min(1, sample)) * 0x7fff, true));
+  return bytes;
+}
+
+async function blobToWhisperWav(blob) {
+  const decodeContext = new AudioContext();
+  try {
+    const decoded = await decodeContext.decodeAudioData(await blob.arrayBuffer());
+    const sampleRate = 16000;
+    const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * sampleRate), sampleRate);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    return wavBytes(await offline.startRendering());
+  } finally { await decodeContext.close(); }
+}
+
 async function enqueueChunk(bytes, mimeType, source, forceAnswer = false) {
-  chunkQueue.push({ bytes, mimeType, source, forceAnswer });
+  const chunk = { bytes, mimeType, source, forceAnswer };
+  // A fala marcada pelo atalho precisa passar na frente de áudio acumulado.
+  forceAnswer ? chunkQueue.unshift(chunk) : chunkQueue.push(chunk);
   if (state.busy) return;
   state.busy = true;
   while (chunkQueue.length) {
@@ -266,7 +310,8 @@ async function addTranscript(text, source, forceAnswer = false) {
   await window.escuta.saveMemory(state.history);
   renderTranscript();
   if ($('#history').classList.contains('active-page')) renderHistory();
-  const automaticMatch = state.settings.autoAnswer && (!state.settings.questionsOnly || isLikelyQuestion(text));
+  const automaticMatch = Boolean(state.settings?.autoAnswer)
+    && (!state.settings?.questionsOnly || isLikelyQuestion(text));
   if (forceAnswer || automaticMatch) {
     state.answerQueue.push(item);
     processAnswerQueue();
@@ -379,14 +424,74 @@ function navigate(page) {
   if (page === 'history') renderHistory();
 }
 
+const shortcutButtons = ['shortcut', 'responseShortcut'];
+let recordingShortcutId = null;
+
+function shortcutParts(accelerator) {
+  return String(accelerator || '').replace('CommandOrControl', 'Ctrl').split('+').map(part => {
+    const labels = { Control: 'Ctrl', Alt: 'Alt', Shift: 'Shift', Command: 'Cmd', Space: 'Espaço', Enter: 'Enter' };
+    return labels[part] || part;
+  });
+}
+
+function renderShortcutButton(id) {
+  const button = $(`#${id}`);
+  const value = button.dataset.accelerator || '';
+  button.querySelector('.shortcut-value').innerHTML = shortcutParts(value).map(part => `<kbd>${escapeHtml(part)}</kbd>`).join(' + ');
+  button.classList.toggle('recording', recordingShortcutId === id);
+  button.querySelector('.shortcut-action').textContent = recordingShortcutId === id ? 'Pressione as teclas…' : 'Clique para alterar';
+}
+
+function acceleratorFromEvent(event) {
+  const modifiers = [];
+  if (event.ctrlKey || event.metaKey) modifiers.push('CommandOrControl');
+  if (event.altKey) modifiers.push('Alt');
+  if (event.shiftKey) modifiers.push('Shift');
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return '';
+  const keyMap = { ' ': 'Space', Spacebar: 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', ',': 'Comma', '.': 'Period', '/': 'Slash', ';': 'Semicolon', '=': 'Plus', '-': 'Minus' };
+  let key = keyMap[event.key] || event.key;
+  if (/^[a-z]$/i.test(key)) key = key.toUpperCase();
+  if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Space|Enter|Tab|Backspace|Delete|Insert|Home|End|PageUp|PageDown|Up|Down|Left|Right|Comma|Period|Slash|Semicolon|Plus|Minus)$/.test(key)) return '';
+  return [...modifiers, key].join('+');
+}
+
+function beginShortcutRecording(id) {
+  recordingShortcutId = id;
+  shortcutButtons.forEach(renderShortcutButton);
+  $(`#${id}`).focus();
+}
+
+shortcutButtons.forEach(id => {
+  const button = $(`#${id}`);
+  button.addEventListener('click', () => beginShortcutRecording(id));
+  button.addEventListener('keydown', event => {
+    if (recordingShortcutId !== id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      recordingShortcutId = null;
+      shortcutButtons.forEach(renderShortcutButton);
+      return;
+    }
+    const accelerator = acceleratorFromEvent(event);
+    if (!accelerator) return;
+    button.dataset.accelerator = accelerator;
+    recordingShortcutId = null;
+    shortcutButtons.forEach(renderShortcutButton);
+  });
+});
+
 async function loadSettings() {
   state.settings = await window.escuta.getSettings();
   $('#language').value = state.settings.language;
+  $('#sttProvider').value = state.settings.sttProvider || 'local';
+  $('#localWhisperModel').value = state.settings.localWhisperModel || 'tiny';
   $('#sttQuality').value = state.settings.sttQuality || 'high';
   $('#technicalVocabulary').value = state.settings.technicalVocabulary || '';
   $('#pauseDuration').value = String(state.settings.pauseDuration || 900);
-  $('#shortcut').value = state.settings.shortcut;
-  $('#responseShortcut').value = state.settings.responseShortcut || 'CommandOrControl+Shift+Enter';
+  $('#shortcut').dataset.accelerator = state.settings.shortcut;
+  $('#responseShortcut').dataset.accelerator = state.settings.responseShortcut || 'CommandOrControl+Shift+Enter';
+  shortcutButtons.forEach(renderShortcutButton);
   $('#autoAnswer').checked = state.settings.autoAnswer;
   $('#questionsOnly').checked = Boolean(state.settings.questionsOnly);
   $('#answerOnStop').checked = state.settings.answerOnStop !== false;
@@ -400,7 +505,14 @@ async function loadSettings() {
   $('#keyStatus').textContent = state.settings.hasApiKey ? '— configurada' : '— necessária';
   $('#captureHint').innerHTML = `ou use <kbd>${escapeHtml(state.settings.shortcut.replaceAll('+', '</kbd> + <kbd>'))}</kbd>`;
   $('#aiState').textContent = state.settings.autoAnswer ? (state.settings.answerProvider === 'ollama' ? `Ollama · ${state.settings.ollamaModel}` : 'OpenAI') : 'Desativada';
+  toggleSttSettings();
   toggleProviderSettings();
+}
+
+function toggleSttSettings() {
+  const isLocal = $('#sttProvider').value === 'local';
+  $('#localSttSettings').classList.toggle('hidden', !isLocal);
+  $('#openAiSttSettings').classList.toggle('hidden', isLocal);
 }
 
 function toggleProviderSettings() {
@@ -414,13 +526,17 @@ function toggleProviderSettings() {
 
 async function refreshCodexStatus() {
   const status = await window.escuta.getCodexStatus();
-  $('#codexStatus').textContent = !status.installed ? 'Codex CLI não instalado' : status.loggedIn ? 'Conectado com ChatGPT' : 'Não conectado';
-  $('#codexLogin').textContent = status.loggedIn ? 'Reconectar' : 'Conectar conta';
+  $('#codexStatus').textContent = status.loggedIn ? (status.expiring ? 'Conectado — renovando sessão no próximo uso' : 'Conectado com ChatGPT') : 'Não conectado';
+  $('#codexLogin').textContent = status.loggedIn ? 'Reconectar conta' : 'Conectar conta';
 }
 
 function formatModelSize(bytes) {
   if (!bytes) return '';
   return ` · ${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
+}
+
+function isOllamaCloudModel(modelName) {
+  return /:cloud$/i.test(String(modelName || '').trim());
 }
 
 async function loadOllamaModels(preferredModel = $('#ollamaModel').value) {
@@ -436,14 +552,16 @@ async function loadOllamaModels(preferredModel = $('#ollamaModel').value) {
     status.textContent = result.error;
     return;
   }
-  if (!result.models.length) {
+  const localModels = result.models.filter(model => !isOllamaCloudModel(model.name));
+  if (!localModels.length) {
     select.innerHTML = '<option value="">Nenhum modelo encontrado</option>';
-    status.innerHTML = 'Nenhum modelo instalado. Execute <code>ollama pull llama3.2</code>.';
+    status.innerHTML = 'Nenhum modelo local instalado. Execute <code>ollama pull qwen3.5:0.8b</code> ou entre no Ollama Cloud.';
     return;
   }
-  select.innerHTML = result.models.map(model => `<option value="${escapeHtml(model.name)}">${escapeHtml(model.name)}${formatModelSize(model.size)}</option>`).join('');
-  select.value = result.models.some(model => model.name === preferredModel) ? preferredModel : result.models[0].name;
-  status.textContent = `${result.models.length} modelo${result.models.length === 1 ? '' : 's'} disponível${result.models.length === 1 ? '' : 'is'}.`;
+  select.innerHTML = localModels.map(model => `<option value="${escapeHtml(model.name)}">${escapeHtml(model.name)}${formatModelSize(model.size)}</option>`).join('');
+  select.value = localModels.some(model => model.name === preferredModel) ? preferredModel : localModels[0].name;
+  const cloudCount = result.models.length - localModels.length;
+  status.textContent = `${localModels.length} modelo${localModels.length === 1 ? '' : 's'} local${localModels.length === 1 ? '' : 'is'} disponível${localModels.length === 1 ? '' : 'is'}${cloudCount ? `; ${cloudCount} modelo${cloudCount === 1 ? '' : 's'} Cloud oculto${cloudCount === 1 ? '' : 's'}.` : '.'}`;
 }
 
 $$('.nav-item').forEach(button => button.addEventListener('click', () => navigate(button.dataset.page)));
@@ -477,8 +595,16 @@ $('#selectAllHistory').addEventListener('click', () => {
   renderHistory();
 });
 $('#answerSelection').addEventListener('click', answerSelectedHistory);
-$('#cancelSttButton').addEventListener('click', () => state.currentSttRequest && window.escuta.cancelRequest(state.currentSttRequest));
-$('#cancelAnswerButton').addEventListener('click', () => state.currentAnswerRequest && window.escuta.cancelRequest(state.currentAnswerRequest));
+$('#cancelSttButton').addEventListener('click', () => {
+  chunkQueue.length = 0;
+  if (state.currentSttRequest) window.escuta.cancelRequest(state.currentSttRequest);
+  $('#cancelSttButton').classList.add('hidden');
+});
+$('#cancelAnswerButton').addEventListener('click', () => {
+  state.answerQueue.length = 0;
+  if (state.currentAnswerRequest) window.escuta.cancelRequest(state.currentAnswerRequest);
+  $('#cancelAnswerButton').classList.add('hidden');
+});
 $('#regenerateAnswer').addEventListener('click', () => {
   const item = [...state.history].reverse().find(entry => entry.answer);
   if (!item || state.answering) return;
@@ -491,11 +617,12 @@ $$('.prompt-presets button').forEach(button => button.addEventListener('click', 
   $('#selectionPrompt').focus();
 }));
 $('#answerProvider').addEventListener('change', toggleProviderSettings);
+$('#sttProvider').addEventListener('change', toggleSttSettings);
 $('#refreshModels').addEventListener('click', () => loadOllamaModels());
 $('#ollamaUrl').addEventListener('change', () => loadOllamaModels());
 $('#codexLogin').addEventListener('click', async () => {
   const output = $('#codexLoginOutput');
-  output.textContent = 'Iniciando login por dispositivo…\n';
+  output.textContent = 'Abrindo o navegador para o login da assinatura…\n';
   output.classList.remove('hidden');
   const result = await window.escuta.loginCodex();
   if (!result.ok) output.textContent += result.error;
@@ -505,7 +632,7 @@ window.escuta.onCodexLoginOutput(text => {
   output.classList.remove('hidden');
   output.textContent += text;
   output.scrollTop = output.scrollHeight;
-  if (/Login concluído/.test(text)) refreshCodexStatus();
+  if (/conectada com sucesso/.test(text)) refreshCodexStatus();
 });
 window.escuta.onAnswerDelta(({ requestId, delta }) => {
   if (requestId !== state.currentAnswerRequest) return;
@@ -519,7 +646,7 @@ window.escuta.onAnswerDelta(({ requestId, delta }) => {
 });
 $('#settingsForm').addEventListener('submit', async event => {
   event.preventDefault();
-  const result = await window.escuta.saveSettings({ apiKey: $('#apiKey').value, language: $('#language').value, sttQuality: $('#sttQuality').value, technicalVocabulary: $('#technicalVocabulary').value.trim(), pauseDuration: Number($('#pauseDuration').value), shortcut: $('#shortcut').value, responseShortcut: $('#responseShortcut').value, answerProvider: $('#answerProvider').value, responseQuality: $('#responseQuality').value, ollamaUrl: $('#ollamaUrl').value.trim(), ollamaModel: $('#ollamaModel').value.trim(), autoAnswer: $('#autoAnswer').checked, questionsOnly: $('#questionsOnly').checked, answerOnStop: $('#answerOnStop').checked, minimizeToTray: $('#minimizeToTray').checked, launchAtLogin: $('#launchAtLogin').checked, systemPrompt: $('#systemPrompt').value });
+  const result = await window.escuta.saveSettings({ apiKey: $('#apiKey').value, language: $('#language').value, sttProvider: $('#sttProvider').value, localWhisperModel: $('#localWhisperModel').value, sttQuality: $('#sttQuality').value, technicalVocabulary: $('#technicalVocabulary').value.trim(), pauseDuration: Number($('#pauseDuration').value), shortcut: $('#shortcut').dataset.accelerator, responseShortcut: $('#responseShortcut').dataset.accelerator, answerProvider: $('#answerProvider').value, responseQuality: $('#responseQuality').value, ollamaUrl: $('#ollamaUrl').value.trim(), ollamaModel: $('#ollamaModel').value.trim(), autoAnswer: $('#autoAnswer').checked, questionsOnly: $('#questionsOnly').checked, answerOnStop: $('#answerOnStop').checked, minimizeToTray: $('#minimizeToTray').checked, launchAtLogin: $('#launchAtLogin').checked, systemPrompt: $('#systemPrompt').value });
   $('#apiKey').value = '';
   $('#saveMessage').textContent = result.ok === false ? result.error : result.responseShortcutOk === false ? 'Ajustes salvos, mas o atalho de resposta já está em uso.' : 'Ajustes salvos.';
   await loadSettings();

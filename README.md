@@ -22,14 +22,14 @@ Todo modelo possui um limite de contexto. Conversas maiores do que o limite acei
 
 ## Executar
 
-Requisitos: Node.js 20+ e uma chave de API da OpenAI.
+Requisito: Node.js 20+. Por padrão, a transcrição usa Whisper.cpp local e não exige conta nem chave de API. No primeiro trecho falado, o aplicativo baixa uma vez o motor (~8 MB) e o modelo local rápido (~43 MB).
 
 ```bash
 npm install
 npm start
 ```
 
-Abra **Ajustes**, informe a chave e salve. A chave é criptografada usando o cofre nativo exposto pelo Electron (`safeStorage`) e nunca é enviada ao renderer.
+Abra **Ajustes → IA e transcrição** para escolher o motor. **Local — Whisper.cpp** funciona sem conta, mantém o áudio no PC e oferece o modelo rápido `tiny` ou o `base` completo mais preciso. Preencha o **Glossário técnico e gírias** com nomes, siglas e produtos importantes: ele é enviado como contexto ao Whisper local para reduzir erros de termos. Você também pode normalizar uma forma fonética, como `TypeScript = tipo script, type script`. **OpenAI API** continua disponível para quem preferir e usa uma chave criptografada pelo cofre nativo do Electron (`safeStorage`), que nunca é enviada ao renderer.
 
 ## Respostas locais com Ollama
 
@@ -89,7 +89,7 @@ OpenAI e Ollama enviam respostas por streaming, exibindo texto UTF-8 à medida q
 
 ## ChatGPT subscription (Codex OAuth)
 
-Nas respostas, o provedor **ChatGPT subscription — Codex OAuth** delega autenticação e execução ao Codex CLI oficial. O aplicativo consulta `codex login status`, inicia `codex login --device-auth` quando solicitado e nunca lê os tokens. As respostas rodam de forma efêmera e com sandbox somente leitura. É necessário ter o Codex CLI instalado. A assinatura não substitui a chave da API usada pelo endpoint de transcrição de arquivos.
+Nas respostas, o provedor **Assinatura ChatGPT — Codex OAuth** abre o navegador e realiza o fluxo PKCE OAuth do Codex em `localhost:1455`, como OpenClaw e OpenCode. O aplicativo guarda a sessão cifrada no cofre nativo do Electron, renova o token automaticamente e envia as respostas para o endpoint Codex da assinatura; não é necessário instalar o Codex CLI nem fornecer chave de API para as respostas. A assinatura não substitui a chave da API caso você escolha **OpenAI API** para a transcrição; o motor local não usa chave alguma.
 
 ## Privacidade e custos
 
