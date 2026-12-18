@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('escuta', {
+contextBridge.exposeInMainWorld('voiceAnswer', {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   setCaptureState: (active) => ipcRenderer.invoke('capture:set-state', active),

@@ -3,4 +3,8 @@ release/
 dist/
 *.log
 .DS_Store
-
+.env*
+!.env.example
+settings.json
+codex-oauth.json
+conversation-memory.json
