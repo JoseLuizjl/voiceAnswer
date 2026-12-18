@@ -16,6 +16,8 @@ let activeShortcut = 'CommandOrControl+Shift+Space';
 let codexLogin;
 let whisperSetup = Promise.resolve();
 const activeRequests = new Map();
+const legacyData = path.join(app.getPath('appData'), 'Escuta AI');
+if (fs.existsSync(legacyData)) app.setPath('userData', legacyData);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) app.quit();
@@ -39,7 +41,7 @@ function loadSettings() {
   const defaults = {
     shortcut: activeShortcut,
     responseShortcut: 'CommandOrControl+Shift+Enter',
-    language: 'pt',
+    language: 'en',
     transcribeModel: 'gpt-transcribe',
     sttProvider: 'local',
     localWhisperModel: 'tiny',
@@ -49,16 +51,14 @@ function loadSettings() {
     answerProvider: 'openai',
     ollamaUrl: 'http://127.0.0.1:11434',
     ollamaModel: 'llama3.2',
-    // A interface e o fluxo principal pressupõem respostas durante a captura.
-    // Manter estes padrões alinhados evita que uma instalação nova pareça
-    // "ouvir, mas não responder" até a captura ser encerrada.
+
     autoAnswer: true,
     questionsOnly: false,
     answerOnStop: true,
     minimizeToTray: true,
     pauseDuration: 900,
     launchAtLogin: false,
-    systemPrompt: 'Responda em português, de forma clara e curta. Use apenas o contexto transcrito. Se não houver pergunta, faça um resumo útil em uma frase.'
+    systemPrompt: 'Answer in clear, concise English using only the transcript. If there is no question, summarize the passage in one sentence.'
   };
   try {
     return { ...defaults, ...JSON.parse(fs.readFileSync(configPath(), 'utf8')) };
@@ -94,7 +94,7 @@ function writeApiKey(value) {
     saveSettings(settings);
     return;
   }
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('A criptografia segura do sistema não está disponível.');
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('System encryption is unavailable.');
   saveSettings({ apiKey: safeStorage.encryptString(value).toString('base64') });
 }
 
@@ -117,7 +117,7 @@ function registerShortcut(accelerator) {
   globalShortcut.unregisterAll();
   if (!globalShortcut.register(accelerator, toggleCapture)) {
     globalShortcut.register(activeShortcut, toggleCapture);
-    return { ok: false, shortcut: activeShortcut, error: 'Atalho já está em uso por outro aplicativo.' };
+    return { ok: false, shortcut: activeShortcut, error: 'Another app uses this shortcut.' };
   }
   activeShortcut = accelerator;
   return { ok: true, shortcut: accelerator };
@@ -145,12 +145,12 @@ function showMainWindow() {
 
 function updateTrayMenu() {
   if (!tray) return;
-  tray.setToolTip(capturing ? 'Escuta AI — ouvindo' : 'Escuta AI — pausado');
+  tray.setToolTip(capturing ? 'Voice Answer — listening' : 'Voice Answer — paused');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: capturing ? 'Pausar captura' : 'Iniciar captura', click: toggleCapture },
-    { label: 'Abrir Escuta AI', click: showMainWindow },
+    { label: capturing ? 'Pause recording' : 'Start recording', click: toggleCapture },
+    { label: 'Open Voice Answer', click: showMainWindow },
     { type: 'separator' },
-    { label: 'Sair', click: () => { app.isQuitting = true; app.quit(); } }
+    { label: 'Quit', click: () => { app.isQuitting = true; app.quit(); } }
   ]));
 }
 
@@ -162,7 +162,7 @@ function createWindow() {
     minWidth: 940,
     minHeight: 650,
     backgroundColor: '#0e1018',
-    title: 'Escuta AI',
+    title: 'Voice Answer',
     icon: trayIcon(),
     show: false,
     webPreferences: {
@@ -185,13 +185,13 @@ function createWindow() {
 
 async function openAI(pathname, options) {
   const key = readApiKey();
-  if (!key) throw new Error('Configure sua chave da OpenAI em Ajustes.');
+  if (!key) throw new Error('Add your OpenAI key in Settings.');
   const response = await fetch(`https://api.openai.com/v1/${pathname}`, {
     ...options,
     headers: { Authorization: `Bearer ${key}`, ...(options.headers || {}) }
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error?.message || `Falha na OpenAI (${response.status}).`);
+  if (!response.ok) throw new Error(data.error?.message || `OpenAI request failed (${response.status}).`);
   return data;
 }
 
@@ -245,7 +245,8 @@ ipcMain.handle('settings:save', (_event, payload) => {
   const responseShortcut = saved.responseShortcut || 'CommandOrControl+Shift+Enter';
   const responseShortcutOk = registerResponseShortcut(responseShortcut);
   saveSettings({ shortcut: shortcutResult.shortcut });
-  return { ...saved, ...shortcutResult, responseShortcutOk, hasApiKey: Boolean(readApiKey()) };
+  const { apiKey, ...publicSettings } = saved;
+  return { ...publicSettings, ...shortcutResult, responseShortcutOk, hasApiKey: Boolean(readApiKey()) };
 });
 
 ipcMain.handle('capture:set-state', (_event, value) => {
@@ -273,7 +274,7 @@ ipcMain.handle('memory:get', () => {
 });
 
 ipcMain.handle('memory:save', (_event, history) => {
-  if (!Array.isArray(history)) throw new Error('Memória inválida.');
+  if (!Array.isArray(history)) throw new Error('Invalid conversation data.');
   fs.mkdirSync(path.dirname(memoryPath()), { recursive: true });
   fs.writeFileSync(memoryPath(), JSON.stringify(history, null, 2));
   return true;
@@ -294,12 +295,12 @@ ipcMain.handle('ollama:list-models', async (_event, requestedUrl) => {
   try {
     const response = await fetch(`${baseUrl}/api/tags`, { signal: controller.signal });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `Ollama respondeu com status ${response.status}.`);
+    if (!response.ok) throw new Error(data.error || `Ollama returned HTTP ${response.status}.`);
     return { ok: true, models: (data.models || []).map(model => ({ name: model.name || model.model, size: model.size || 0 })) };
   } catch (error) {
     const message = error.name === 'AbortError'
-      ? 'O Ollama não respondeu em 5 segundos.'
-      : 'Não foi possível consultar o Ollama. Confirme que ele está aberto.';
+      ? 'Ollama did not respond within 5 seconds.'
+      : 'Could not reach Ollama. Check that it is running.';
     return { ok: false, models: [], error: message };
   } finally {
     clearTimeout(timeout);
@@ -325,7 +326,7 @@ function readCodexAuth() {
 }
 
 function writeCodexAuth(tokens) {
-  if (!safeStorage.isEncryptionAvailable()) throw new Error('A criptografia segura do sistema não está disponível.');
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('System encryption is unavailable.');
   fs.mkdirSync(path.dirname(codexAuthPath()), { recursive: true });
   fs.writeFileSync(codexAuthPath(), JSON.stringify({ value: safeStorage.encryptString(JSON.stringify(tokens)).toString('base64') }), { mode: 0o600 });
 }
@@ -333,15 +334,15 @@ function writeCodexAuth(tokens) {
 async function exchangeCodexToken(params) {
   const response = await fetch(CODEX_TOKEN_URL, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error_description || data.error || 'Não foi possível concluir a autenticação OpenAI.');
+  if (!response.ok) throw new Error(data.error_description || data.error || 'OpenAI authentication failed.');
   return data;
 }
 
 async function freshCodexAuth() {
   const current = readCodexAuth();
-  if (!current) throw new Error('Conecte sua conta ChatGPT para usar a assinatura.');
+  if (!current) throw new Error('Connect your ChatGPT account to use your subscription.');
   if (current.accessToken && current.expiresAt > Date.now() + 120000) return current;
-  if (!current.refreshToken) throw new Error('Sua sessão ChatGPT expirou. Conecte a conta novamente.');
+  if (!current.refreshToken) throw new Error('Your ChatGPT session expired. Sign in again.');
   const tokens = await exchangeCodexToken({ grant_type: 'refresh_token', refresh_token: current.refreshToken, client_id: CODEX_CLIENT_ID });
   const next = { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || current.refreshToken, accountId: accountIdFromTokens(tokens) || current.accountId || '', expiresAt: Date.now() + Number(tokens.expires_in || 3600) * 1000 };
   writeCodexAuth(next);
@@ -354,7 +355,7 @@ ipcMain.handle('codex:status', () => {
 });
 
 ipcMain.handle('codex:login', async event => {
-  if (codexLogin) return { ok: false, error: 'Um login já está em andamento.' };
+  if (codexLogin) return { ok: false, error: 'Sign-in is already in progress.' };
   const verifier = crypto.randomBytes(32).toString('base64url');
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
   const state = crypto.randomBytes(24).toString('hex');
@@ -368,58 +369,58 @@ ipcMain.handle('codex:login', async event => {
       const oauthError = url.searchParams.get('error');
       if (returnedState !== state) {
         response.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        response.end('<h2>Autenticação não concluída</h2><p>Volte ao Escuta AI e tente novamente.</p>');
-        sendLogin('\nFalha no retorno OAuth: estado inválido.');
+        response.end('<h2>Sign-in incomplete</h2><p>Return to Voice Answer and try again.</p>');
+        sendLogin('\nOAuth callback failed (invalid state).');
         return;
       }
       if (oauthError) {
         response.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        response.end('<h2>Autenticação não concluída</h2><p>Volte ao Escuta AI e tente novamente.</p>');
-        sendLogin(`\nFalha no retorno OAuth: ${oauthError}.`);
+        response.end('<h2>Sign-in incomplete</h2><p>Return to Voice Answer and try again.</p>');
+        sendLogin(`\nOAuth callback failed (${oauthError}).`);
         codexLogin?.finish();
         return;
       }
       if (!code) {
         response.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        response.end('<h2>Autenticação não concluída</h2><p>Volte ao Escuta AI e tente novamente.</p>');
-        sendLogin('\nFalha no retorno OAuth: código ausente.');
+        response.end('<h2>Sign-in incomplete</h2><p>Return to Voice Answer and try again.</p>');
+        sendLogin('\nOAuth callback failed (missing code).');
         return;
       }
       try {
         const tokens = await exchangeCodexToken({ grant_type: 'authorization_code', code, redirect_uri: CODEX_REDIRECT_URI, client_id: CODEX_CLIENT_ID, code_verifier: verifier });
         writeCodexAuth({ accessToken: tokens.access_token, refreshToken: tokens.refresh_token, accountId: accountIdFromTokens(tokens), expiresAt: Date.now() + Number(tokens.expires_in || 3600) * 1000 });
         response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        response.end('<h2>Autenticação concluída</h2><p>Você pode fechar esta janela e voltar ao Escuta AI.</p><script>window.close()</script>');
-        sendLogin('\nConta ChatGPT conectada com sucesso.');
+        response.end('<h2>Signed in</h2><p>Close this window and return to Voice Answer.</p><script>window.close()</script>');
+        sendLogin('\nChatGPT connected.');
       } catch (error) {
         response.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-        response.end('<h2>Falha ao concluir autenticação</h2><p>Volte ao Escuta AI e tente novamente.</p>');
+        response.end('<h2>Sign-in failed</h2><p>Return to Voice Answer and try again.</p>');
         sendLogin(`\n${error.message}`);
       } finally { codexLogin?.finish(); }
     });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(1455, '127.0.0.1', resolve); });
-    const timeout = setTimeout(() => { sendLogin('\nO login expirou; tente novamente.'); finish(); }, 5 * 60 * 1000);
+    const timeout = setTimeout(() => { sendLogin('\nSign-in timed out. Try again.'); finish(); }, 5 * 60 * 1000);
     const finish = () => { clearTimeout(timeout); server.close(); codexLogin = null; };
     codexLogin = { finish };
     const authorize = new URL('https://auth.openai.com/oauth/authorize');
-    authorize.search = new URLSearchParams({ response_type: 'code', client_id: CODEX_CLIENT_ID, redirect_uri: CODEX_REDIRECT_URI, scope: 'openid profile email offline_access', code_challenge: challenge, code_challenge_method: 'S256', state, id_token_add_organizations: 'true', codex_cli_simplified_flow: 'true', originator: 'escuta-ai' }).toString();
-    sendLogin('Abrindo o navegador para conectar sua conta ChatGPT…\n');
+    authorize.search = new URLSearchParams({ response_type: 'code', client_id: CODEX_CLIENT_ID, redirect_uri: CODEX_REDIRECT_URI, scope: 'openid profile email offline_access', code_challenge: challenge, code_challenge_method: 'S256', state, id_token_add_organizations: 'true', codex_cli_simplified_flow: 'true', originator: 'voice-answer' }).toString();
+    sendLogin('Opening your browser to sign in to ChatGPT…\n');
     await shell.openExternal(authorize.toString());
     return { ok: true };
   } catch (error) {
     codexLogin?.finish();
     codexLogin = null;
-    return { ok: false, error: error.code === 'EADDRINUSE' ? 'A porta local 1455 está ocupada. Feche outro login Codex/OpenCode e tente novamente.' : error.message };
+    return { ok: false, error: error.code === 'EADDRINUSE' ? 'Port 1455 is busy. Close other Codex or OpenCode sign-in windows and try again.' : error.message };
   }
 });
 
 async function downloadFile(url, destination, expectedHash, algorithm = 'sha256') {
   const temporary = `${destination}.download`;
   const response = await fetch(url, { redirect: 'follow' });
-  if (!response.ok || !response.body) throw new Error(`Não foi possível baixar o recurso local (${response.status}).`);
+  if (!response.ok || !response.body) throw new Error(`Download failed (${response.status}).`);
   await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temporary));
   const hash = crypto.createHash(algorithm).update(fs.readFileSync(temporary)).digest('hex');
-  if (hash !== expectedHash) { fs.unlinkSync(temporary); throw new Error('A verificação de segurança do download local falhou.'); }
+  if (hash !== expectedHash) { fs.unlinkSync(temporary); throw new Error('Download verification failed.'); }
   fs.renameSync(temporary, destination);
 }
 
@@ -441,7 +442,7 @@ function findWhisperCli(directory) {
 }
 
 async function ensureWhisperUnlocked(modelName) {
-  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('O STT local automático está disponível nesta versão para Windows 64 bits.');
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Automatic local transcription requires 64-bit Windows.');
   const root = whisperPath();
   const binaryRoot = path.join(root, 'bin');
   const modelsRoot = path.join(root, 'models');
@@ -454,7 +455,7 @@ async function ensureWhisperUnlocked(modelName) {
     new AdmZip(archive).extractAllTo(binaryRoot, true);
     fs.unlinkSync(archive);
     executable = findWhisperCli(binaryRoot);
-    if (!executable) throw new Error('O pacote Whisper.cpp não contém o executável esperado.');
+    if (!executable) throw new Error('The whisper.cpp executable is missing from the archive.');
   }
   const model = WHISPER_MODELS[modelName] || WHISPER_MODELS.tiny;
   const modelPath = path.join(modelsRoot, model.file);
@@ -471,7 +472,7 @@ function ensureWhisper(modelName) {
 function runWhisper({ executable, modelPath, wavPath, language, prompt, requestId }) {
   return new Promise((resolve, reject) => {
     const outputBase = wavPath.slice(0, -4);
-    const args = ['-m', modelPath, '-f', wavPath, '-l', language === 'auto' ? 'auto' : language || 'pt', '-t', String(Math.max(2, Math.min(6, os.cpus().length - 1))), '-nt', '-otxt', '-of', outputBase];
+    const args = ['-m', modelPath, '-f', wavPath, '-l', language === 'auto' ? 'auto' : language || 'en', '-t', String(Math.max(2, Math.min(6, os.cpus().length - 1))), '-nt', '-otxt', '-of', outputBase];
     if (prompt) args.push('--prompt', prompt);
     const child = spawn(executable, args, { windowsHide: true });
     if (requestId) activeRequests.set(requestId, { kill: () => child.kill('SIGTERM') });
@@ -481,8 +482,8 @@ function runWhisper({ executable, modelPath, wavPath, language, prompt, requestI
     child.stdout.on('data', data => { output += data.toString(); });
     child.on('error', error => reject(error));
     child.on('close', code => {
-      if (code !== 0) { reject(new Error(code === null ? 'Transcrição interrompida.' : errors.trim() || output.trim() || `Whisper encerrou com código ${code}.`)); return; }
-      try { resolve(fs.readFileSync(`${outputBase}.txt`, 'utf8').trim()); } catch { reject(new Error('O Whisper não retornou uma transcrição.')); }
+      if (code !== 0) { reject(new Error(code === null ? 'Transcription stopped.' : errors.trim() || output.trim() || `Whisper exited with code ${code}.`)); return; }
+      try { resolve(fs.readFileSync(`${outputBase}.txt`, 'utf8').trim()); } catch { reject(new Error('Whisper returned no transcript.')); }
     });
   });
 }
@@ -511,9 +512,9 @@ async function resolveOllamaLocalModel(baseUrl, selectedModel, signal) {
   if (!isOllamaCloudModel(selectedModel)) return selectedModel || 'llama3.2';
   const response = await fetch(`${baseUrl}/api/tags`, { signal });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Ollama respondeu com status ${response.status}.`);
+  if (!response.ok) throw new Error(data.error || `Ollama returned HTTP ${response.status}.`);
   const localModel = (data.models || []).find(model => !isOllamaCloudModel(model.name));
-  if (!localModel?.name) throw new Error('O modelo selecionado é do Ollama Cloud e não há nenhum modelo local instalado. Execute `ollama pull qwen3.5:0.8b` ou entre no Ollama Cloud com `ollama signin`.');
+  if (!localModel?.name) throw new Error('No local models found. Run ollama pull qwen3.5:0.8b or sign in with ollama signin.');
   return localModel.name;
 }
 
@@ -522,8 +523,8 @@ ipcMain.handle('audio:transcribe', async (_event, { bytes, mimeType, language, r
   const controller = new AbortController();
   if (requestId) activeRequests.set(requestId, { abort: () => controller.abort() });
   if (settings.sttProvider === 'local') {
-    if (!mimeType?.includes('wav')) throw new Error('O áudio local não pôde ser convertido para WAV.');
-    const wavPath = path.join(os.tmpdir(), `escuta-ai-${crypto.randomUUID()}.wav`);
+    if (!mimeType?.includes('wav')) throw new Error('Could not convert audio to WAV.');
+    const wavPath = path.join(os.tmpdir(), `voice-answer-${crypto.randomUUID()}.wav`);
     const outputPath = `${wavPath.slice(0, -4)}.txt`;
     try {
       fs.writeFileSync(wavPath, Buffer.from(bytes));
@@ -536,9 +537,9 @@ ipcMain.handle('audio:transcribe', async (_event, { bytes, mimeType, language, r
       const vocabulary = String(settings.technicalVocabulary || '').trim();
       const glossaryTerms = vocabulary.split(/[\n;]/).map(line => line.split(/\s*(?:=|=>)\s*/, 1)[0].trim()).filter(Boolean).join(', ');
       const prompt = [
-        'A fala é principalmente português brasileiro, mas alterna naturalmente com inglês técnico, gírias, nomes de produtos, programação, siglas e APIs. Não traduza, não explique e preserve a grafia/capitalização dos termos técnicos.',
-        glossaryTerms ? `Glossário com a grafia correta: ${glossaryTerms}.` : '',
-        previousText ? `Contexto anterior: ${previousText}` : ''
+        'Transcribe speech in the original language. Preserve technical terms, names, acronyms and capitalization.',
+        glossaryTerms ? `Preferred spellings: ${glossaryTerms}.` : '',
+        previousText ? `Previous transcript: ${previousText}` : ''
       ].filter(Boolean).join(' ');
       const transcript = await runWhisper({ ...whisper, wavPath, language, prompt: prompt.slice(0, 1600), requestId });
       return applyGlossary(transcript, vocabulary);
@@ -584,16 +585,16 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
   const requestController = new AbortController();
   if (requestId) activeRequests.set(requestId, { abort: () => requestController.abort() });
   const quality = settings.responseQuality || 'balanced';
-  const assistantInstructions = `${settings.systemPrompt}\n\nRegras fixas: interprete corretamente transcrições de reuniões, chamadas e vídeos. Identifique perguntas mesmo sem pontuação perfeita. Preserve termos técnicos, siglas e nomes. Responda diretamente à fala em foco, usando a memória apenas como contexto. Não invente conteúdo que não esteja na transcrição.`;
+  const assistantInstructions = `${settings.systemPrompt}\n\nRecognize questions even when punctuation is missing. Preserve names, acronyms and technical terms. Answer the current passage directly. Use earlier passages only for context and stick to the transcript.`;
   const conversation = (history || []).flatMap(item => {
-    const messages = [{ role: 'user', content: `[${item.speaker || 'Áudio'}] ${item.text}` }];
+    const messages = [{ role: 'user', content: `[${item.speaker || 'Audio'}] ${item.text}` }];
     if (item.answer) messages.push({ role: 'assistant', content: item.answer });
     return messages;
   });
   if (!conversation.length) conversation.push({ role: 'user', content: transcript });
   if (focusText) {
-    const instruction = customPrompt?.trim() || 'Responda especificamente ao conteúdo selecionado.';
-    conversation.push({ role: 'user', content: `Instrução para esta resposta:\n${instruction}\n\nTrecho selecionado:\n${focusText}\n\nUse toda a memória da conversa como contexto, mas concentre a resposta no trecho selecionado e na instrução acima.` });
+    const instruction = customPrompt?.trim() || 'Respond to the selected passage.';
+    conversation.push({ role: 'user', content: `Instructions:\n${instruction}\n\nSelected passage:\n${focusText}\n\nUse conversation history as context. Focus on the selection and instructions above.` });
   }
   if (settings.answerProvider === 'ollama') {
     const timeout = setTimeout(() => requestController.abort(), 120000);
@@ -624,10 +625,10 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
         if (response.status === 401 || response.status === 403) {
           const cloud = String(settings.ollamaModel || '').includes(':cloud');
           throw new Error(cloud
-            ? `O modelo ${settings.ollamaModel} é do Ollama Cloud e exige login. Escolha um modelo local ou execute \`ollama pull gemma3:1b\`.`
-            : 'O Ollama recusou a solicitação. Verifique a conta, o modelo e o endereço configurados.');
+            ? `Sign in to Ollama Cloud for ${settings.ollamaModel} or choose a local model.`
+            : 'Ollama rejected the request. Check the account, model and URL.');
         }
-        throw new Error(data.error || `Ollama respondeu com status ${response.status}.`);
+        throw new Error(data.error || `Ollama returned HTTP ${response.status}.`);
       }
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
@@ -648,9 +649,9 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
       }
       return answer.trim();
     } catch (error) {
-      if (error.name === 'AbortError') throw new Error('O Ollama demorou mais de 2 minutos para responder.');
+      if (error.name === 'AbortError') throw new Error('Ollama timed out after two minutes.');
       if (error.cause?.code === 'ECONNREFUSED' || error.message === 'fetch failed') {
-        throw new Error('Não foi possível conectar ao Ollama. Confirme que ele está aberto e executando.');
+        throw new Error('Cannot reach Ollama. Check that it is running.');
       }
       throw error;
     } finally {
@@ -668,8 +669,8 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
       Authorization: `Bearer ${auth.accessToken}`,
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      originator: 'escuta-ai',
-      'User-Agent': `Escuta-AI/${app.getVersion()}`
+      originator: 'voice-answer',
+      'User-Agent': `Voice-Answer/${app.getVersion()}`
     };
     if (auth.accountId) headers['ChatGPT-Account-Id'] = auth.accountId;
     const response = await fetch('https://chatgpt.com/backend-api/codex/responses', {
@@ -678,7 +679,7 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
-      throw new Error(data.error?.message || data.detail || `Falha na assinatura ChatGPT (${response.status}).`);
+      throw new Error(data.error?.message || data.detail || `ChatGPT request failed (${response.status}).`);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
@@ -712,7 +713,7 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
   }[quality] || { model: 'gpt-5.6-terra', effort: 'low', maxTokens: 400 };
   try {
     const key = readApiKey();
-    if (!key) throw new Error('Configure sua chave da OpenAI em Ajustes.');
+    if (!key) throw new Error('Add your OpenAI key in Settings.');
     const response = await fetch('https://api.openai.com/v1/responses', {
       method: 'POST',
       signal: requestController.signal,
@@ -726,12 +727,12 @@ ipcMain.handle('ai:answer', async (_event, { transcript, history, focusText, cus
       max_output_tokens: openAIProfile.maxTokens,
       store: false,
       stream: true,
-      prompt_cache_key: 'escuta-ai-conversation'
+      prompt_cache_key: 'voice-answer-conversation'
       })
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
-      throw new Error(data.error?.message || `Falha na OpenAI (${response.status}).`);
+      throw new Error(data.error?.message || `OpenAI request failed (${response.status}).`);
     }
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
