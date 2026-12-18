@@ -1,25 +1,26 @@
 {
-  "name": "escuta-ai",
+  "name": "voice-answer",
   "version": "0.1.0",
-  "description": "Transcrição contínua do microfone e do áudio do computador com respostas por IA.",
+  "description": "Transcribe microphone and system audio and ask questions about the transcript.",
   "main": "src/main.js",
-  "author": "Escuta AI",
+  "author": "JoseLuizjl",
   "license": "MIT",
   "scripts": {
+    "test": "node --test test/*.test.js",
     "start": "electron .",
     "dev": "electron . --dev",
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/renderer.js",
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/input.js && node --check src/renderer.js",
     "dist:win": "electron-builder --win nsis",
     "dist:linux": "electron-builder --linux AppImage deb",
     "dist": "electron-builder --win nsis --linux AppImage deb"
   },
   "devDependencies": {
-    "electron": "^38.0.0",
-    "electron-builder": "^26.0.12"
+    "electron": "^43.10.1",
+    "electron-builder": "^26.18.0"
   },
   "build": {
     "appId": "com.escutaai.desktop",
-    "productName": "Escuta AI",
+    "productName": "Voice Answer",
     "asar": true,
     "files": [
       "src/**/*",
@@ -46,13 +47,10 @@
   },
   "dependencies": {
     "@highlightjs/cdn-assets": "^11.12.0",
-    "adm-zip": "^0.5.16",
-    "dompurify": "^3.4.14",
+    "adm-zip": "^0.6.1",
+    "dompurify": "^3.5.1",
     "highlight.js": "^11.12.0",
     "katex": "^0.18.5",
     "marked": "^18.0.11"
-  },
-  "allowScripts": {
-    "electron@38.8.6": true
   }
 }
